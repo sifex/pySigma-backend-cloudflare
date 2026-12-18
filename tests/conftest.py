@@ -7,12 +7,18 @@
    the dialect of Cloudflare's wirefilter engine 0.6.1 and parsed by it; that
    also compiles each regex with Rust's regex crate. Set REQUIRE_WIREFILTER=1
    to fail instead of skipping this when the checker is missing (CI does).
+
+Terraform output is checked with Terraform itself when it is installed (or the
+TERRAFORM variable names it): ``terraform fmt`` and ``terraform validate``
+against the Cloudflare provider, versions 4 and 5. Set REQUIRE_TERRAFORM=1 to
+fail when it is missing.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -62,6 +68,67 @@ def wirefilter():
     checker = Wirefilter(WIREFILTER_BIN)
     yield checker
     checker.close()
+
+
+class Terraform:
+    """Terraform workspaces: one per Cloudflare provider major version, and one
+    without providers for evaluating HCL values."""
+
+    def __init__(self, binary: str, root: Path):
+        self.binary = binary
+        self.root = root
+        self.workspaces: dict[int, Path] = {}
+
+    def run(self, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "CHECKPOINT_DISABLE": "1", "TF_IN_AUTOMATION": "1"}
+        return subprocess.run(
+            [self.binary, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=300
+        )
+
+    def workspace(self, provider: int) -> Path:
+        if provider not in self.workspaces:
+            path = self.root / f"provider{provider}"
+            path.mkdir()
+            (path / "versions.tf").write_text(
+                "terraform {\n  required_providers {\n    cloudflare = {\n"
+                f'      source  = "cloudflare/cloudflare"\n      version = "~> {provider}.0"\n'
+                "    }\n  }\n}\n"
+            )
+            result = self.run(path, "init", "-backend=false", "-input=false", "-no-color")
+            assert result.returncode == 0, result.stderr
+            self.workspaces[provider] = path
+        return self.workspaces[provider]
+
+    def check(self, hcl: str, provider: int) -> None:
+        """Assert that HCL is formatted as terraform fmt would and valid for the provider."""
+        path = self.workspace(provider)
+        (path / "rules.tf").write_text(hcl)
+        fmt = self.run(path, "fmt", "-check", "-diff", "-no-color", "rules.tf")
+        assert fmt.returncode == 0, f"not formatted as terraform fmt would:\n{fmt.stdout}"
+        validate = self.run(path, "validate", "-json", "-no-color")
+        result = json.loads(validate.stdout)
+        assert result["valid"], json.dumps(result["diagnostics"], indent=2)
+
+    def values(self, literals: list[str]) -> list:
+        """Evaluate HCL expressions, e.g. string literals, with terraform apply."""
+        path = self.root / f"values{len(list(self.root.iterdir()))}"
+        path.mkdir()
+        body = ",\n".join(f"    {literal}" for literal in literals)
+        (path / "main.tf").write_text(f'output "values" {{\n  value = [\n{body}\n  ]\n}}\n')
+        for args in (["init", "-input=false"], ["apply", "-auto-approve", "-input=false"]):
+            result = self.run(path, *args, "-no-color")
+            assert result.returncode == 0, result.stderr
+        return json.loads(self.run(path, "output", "-json", "values").stdout)
+
+
+@pytest.fixture(scope="session")
+def terraform(tmp_path_factory):
+    binary = os.environ.get("TERRAFORM") or shutil.which("terraform")
+    if not binary:
+        if os.environ.get("REQUIRE_TERRAFORM"):
+            pytest.fail("terraform is not installed")
+        pytest.skip("terraform is not installed")
+    return Terraform(binary, tmp_path_factory.mktemp("terraform"))
 
 
 @pytest.fixture

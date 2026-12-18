@@ -35,9 +35,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tests/wirefilter
-      # Cloudflare's wirefilter engine, used by the tests marked "wirefilter".
+      # Cloudflare's wirefilter engine, which checks every generated expression.
       - name: Build the wirefilter checker
         run: cargo build --release --locked --manifest-path tests/wirefilter/Cargo.toml
+      # Checks the terraform output format with the Cloudflare provider (v4 and v5).
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
       - name: Install
         run: |
           uv sync --frozen
@@ -46,3 +50,4 @@ jobs:
         run: uv run --no-sync pytest --cov --cov-report=term
         env:
           REQUIRE_WIREFILTER: "1"
+          REQUIRE_TERRAFORM: "1"

@@ -44,7 +44,8 @@ print(CloudflareBackend().convert(rules))
 ```
 
 With [sigma-cli](https://github.com/SigmaHQ/sigma-cli):
-`sigma convert -t cloudflare rule.yml`, or `-f rule` for the JSON custom rule.
+`sigma convert -t cloudflare rule.yml`, `-f rule` for the JSON custom rule, or
+`-f terraform` for a Terraform resource.
 
 ## How Sigma maps to the Rules language
 
@@ -161,6 +162,65 @@ changed with the options above.
   }
   ```
 
+- `terraform`: a [`cloudflare_ruleset`](https://registry.terraform.io/providers/cloudflare/cloudflare/latest/docs/resources/ruleset)
+  resource for the Cloudflare Terraform provider, with one custom rule per Sigma
+  rule (see [Terraform](#terraform)).
+
+## Terraform
+
+```sh
+sigma convert -t cloudflare -f terraform -O rule_action=block rules/ > sigma_rules.tf
+```
+
+```hcl
+variable "cloudflare_zone_id" {
+  description = "ID of the Cloudflare zone the custom rules apply to"
+  type        = string
+}
+
+resource "cloudflare_ruleset" "sigma_custom_rules" {
+  zone_id     = var.cloudflare_zone_id
+  name        = "Custom rules converted from Sigma"
+  description = "Converted from Sigma rules by pySigma-backend-cloudflare"
+  kind        = "zone"
+  phase       = "http_request_firewall_custom"
+
+  rules = [
+    {
+      ref         = "7b0f3f4e-2d6a-4c1e-9f2b-3a5d8c9e1f20"
+      description = "SQLmap user agent"
+      expression  = "lower(http.user_agent) contains \"sqlmap\""
+      action      = "block"
+      enabled     = true
+    },
+  ]
+}
+```
+
+The resource is the zone's entry point ruleset for the
+`http_request_firewall_custom` phase, which holds **all** of a zone's custom
+rules: applying it replaces custom rules created elsewhere, for example in the
+dashboard. If the zone already has custom rules,
+[import](https://developers.cloudflare.com/terraform/advanced-topics/import-cloudflare-resources/)
+that ruleset first, or put your other custom rules in the same Terraform
+configuration.
+
+Each rule's `ref` is the Sigma rule's `id` (or its title, if it has none), so a
+rule keeps its identity in Cloudflare when it is edited. Rules that fail to
+convert are left out; sigma-cli reports them.
+
+| Backend option | Default | Effect |
+| --- | --- | --- |
+| `terraform_provider` | `5` | Major version of the Cloudflare provider: `5` (`rules = [{ … }]`) or `4` (`rules { … }` blocks). |
+| `terraform_zone_id` | `var.cloudflare_zone_id` | A zone ID, or a reference such as `cloudflare_zone.example.id`. |
+| `terraform_declare_variable` | `true` | Declare the `var.…` variable used for the zone ID. Set to `false` if your configuration already declares it. |
+| `terraform_resource_name` | `sigma_custom_rules` | Name of the `cloudflare_ruleset` resource. |
+| `terraform_ruleset_name` | `Custom rules converted from Sigma` | `name` of the ruleset. |
+
+Strings are escaped for HCL, including `${` and `%{`, so values such as
+`${jndi:` stay literal. The tests run `terraform fmt -check` and
+`terraform validate` on the output with providers 4 and 5.
+
 ## Limitations
 
 - `matches` (regular expressions) needs a Business or Enterprise plan, and the
@@ -199,7 +259,9 @@ cargo build --release --manifest-path tests/wirefilter/Cargo.toml
 ```
 
 Without it those checks are skipped; set `REQUIRE_WIREFILTER=1` to make them
-mandatory, as CI does. Property-based tests (Hypothesis) compare the matching
+mandatory, as CI does. Likewise, the Terraform tests run when `terraform` is on
+the `PATH` (or `TERRAFORM` names it); they download the Cloudflare provider on
+first use. Set `REQUIRE_TERRAFORM=1` to make them mandatory. Property-based tests (Hypothesis) compare the matching
 behaviour of generated expressions with Sigma's semantics.
 
 CI runs the tests on Python 3.10–3.13 against pySigma 1.x and 2.x. Publishing a GitHub release

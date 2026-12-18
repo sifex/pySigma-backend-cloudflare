@@ -228,7 +228,7 @@ def test_rule_description_takes_the_longest_sigma_title():
 
 
 def test_formats_are_declared():
-    assert set(CloudflareBackend.formats) == {"default", "rule"}
+    assert set(CloudflareBackend.formats) == {"default", "rule", "terraform"}
 
 
 # ── Plugin registration ───────────────────────────────────────────────────────

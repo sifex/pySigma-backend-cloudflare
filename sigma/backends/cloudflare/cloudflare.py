@@ -249,6 +249,7 @@ class CloudflareBackend(TextQueryBackend):
     formats: ClassVar[dict[str, str]] = {
         "default": "Plain Rules language expression",
         "rule": "Custom rule as JSON, ready for the Rulesets API",
+        "terraform": "cloudflare_ruleset resource for the Cloudflare Terraform provider",
     }
     requires_pipeline: ClassVar[bool] = False
     # Maps Sigma web log fields (cs-uri-query, c-useragent, …) to Cloudflare fields.
@@ -314,6 +315,8 @@ class CloudflareBackend(TextQueryBackend):
             backend_options, "max_expression_length", MAX_EXPRESSION_LENGTH
         )
         self.max_regexes: int = self._int_option(backend_options, "max_regexes", MAX_REGEXES)
+        # Options of the "terraform" output format.
+        self.terraform = TerraformOptions.from_backend_options(backend_options)
 
     @staticmethod
     def _int_option(options: dict[str, Any], name: str, default: int) -> int:
@@ -755,6 +758,29 @@ class CloudflareBackend(TextQueryBackend):
                 source=getattr(rule, "source", None),
             )
 
+    @staticmethod
+    def rule_description(rule: SigmaRule | SigmaCorrelationRule) -> str:
+        return (rule.title or str(rule.id or "Sigma rule"))[:500]
+
+    def finalize_query_terraform(
+        self,
+        rule: SigmaRule | SigmaCorrelationRule,
+        query: str,
+        index: int,
+        state: ConversionState,
+    ) -> dict[str, Any]:
+        base = str(rule.id) if rule.id else slug(rule.title or "") or "sigma_rule"
+        return {
+            "ref": base if index == 0 else f"{base}_{index + 1}",
+            "description": self.rule_description(rule),
+            "expression": query,
+            "action": self.rule_action,
+            "enabled": True,
+        }
+
+    def finalize_output_terraform(self, queries: list[dict[str, Any]]) -> str:
+        return render_terraform(queries, self.terraform)
+
     def finalize_query_rule(
         self,
         rule: SigmaRule | SigmaCorrelationRule,
@@ -762,13 +788,176 @@ class CloudflareBackend(TextQueryBackend):
         index: int,
         state: ConversionState,
     ) -> dict[str, Any]:
-        description = rule.title or str(rule.id or "Sigma rule")
         return {
             "action": self.rule_action,
-            "description": description[:500],
+            "description": self.rule_description(rule),
             "enabled": True,
             "expression": query,
         }
 
     def finalize_output_rule(self, queries: list[dict[str, Any]]) -> str:
         return "\n".join(json.dumps(q, indent=2) for q in queries)
+
+
+# ── Terraform ─────────────────────────────────────────────────────────────────
+
+_HCL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+# A reference such as var.cloudflare_zone_id or cloudflare_zone.example.id.
+_HCL_REFERENCE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*|\[\d+\])+$")
+_ZONE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def hcl_string(value: str) -> str:
+    """A quoted HCL string literal; ``${`` and ``%{`` are escaped, not templates."""
+    out = []
+    for i, char in enumerate(value):
+        if char == "\\":
+            out.append("\\\\")
+        elif char == '"':
+            out.append('\\"')
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\r":
+            out.append("\\r")
+        elif char == "\t":
+            out.append("\\t")
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            out.append(f"\\u{ord(char):04x}")
+        elif char in "$%" and value[i + 1 : i + 2] == "{":
+            out.append(char + char)
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+def slug(text: str) -> str:
+    """A rule ref from a title: lower-case letters, digits and underscores."""
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:100]
+
+
+class TerraformOptions:
+    """Backend options of the ``terraform`` output format."""
+
+    def __init__(
+        self,
+        provider: str = "5",
+        zone_id: str = "var.cloudflare_zone_id",
+        resource_name: str = "sigma_custom_rules",
+        ruleset_name: str = "Custom rules converted from Sigma",
+        declare_variable: str | bool = True,
+    ):
+        provider = str(provider).lower().removeprefix("v").split(".")[0]
+        if provider not in ("4", "5"):
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"terraform_provider must be 4 or 5 (the Cloudflare provider's major"
+                f" version), not {provider!r}."
+            )
+        if _ZONE_ID_RE.match(zone_id):
+            zone = hcl_string(zone_id)
+        elif _HCL_REFERENCE_RE.match(zone_id):
+            zone = zone_id
+        else:
+            raise SigmaFeatureNotSupportedByBackendError(
+                "terraform_zone_id must be a zone ID (32 hex digits) or a Terraform reference"
+                f" such as var.cloudflare_zone_id, not {zone_id!r}."
+            )
+        if not _HCL_IDENTIFIER_RE.match(resource_name):
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"terraform_resource_name must be a Terraform name, not {resource_name!r}."
+            )
+        if isinstance(declare_variable, str):
+            if declare_variable.lower() not in ("true", "false", "yes", "no", "1", "0"):
+                raise SigmaFeatureNotSupportedByBackendError(
+                    f"terraform_declare_variable must be true or false, not {declare_variable!r}."
+                )
+            declare_variable = declare_variable.lower() in ("true", "yes", "1")
+        # Declare the variable the zone ID comes from, so the output is a complete file.
+        self.variable = (
+            zone.removeprefix("var.")
+            if declare_variable and re.match(r"^var\.[A-Za-z_][A-Za-z0-9_-]*$", zone)
+            else None
+        )
+        self.provider = int(provider)
+        self.zone_id = zone
+        self.resource_name = resource_name
+        self.ruleset_name = ruleset_name
+
+    @classmethod
+    def from_backend_options(cls, options: dict[str, Any]) -> TerraformOptions:
+        names = {
+            "terraform_provider": "provider",
+            "terraform_zone_id": "zone_id",
+            "terraform_resource_name": "resource_name",
+            "terraform_ruleset_name": "ruleset_name",
+            "terraform_declare_variable": "declare_variable",
+        }
+        return cls(**{names[k]: str(v) for k, v in options.items() if k in names})
+
+
+def _attributes(pairs: list[tuple[str, str]], indent: str) -> list[str]:
+    """``key = value`` lines, aligned the way ``terraform fmt`` aligns them."""
+    width = max(len(key) for key, _ in pairs)
+    return [f"{indent}{key.ljust(width)} = {value}" for key, value in pairs]
+
+
+def render_terraform(rules: list[dict[str, Any]], options: TerraformOptions) -> str:
+    """A ``cloudflare_ruleset`` resource holding the zone's custom rules.
+
+    Rule refs are made unique: Cloudflare requires it within a ruleset.
+    """
+    seen: dict[str, int] = {}
+    rule_attributes = []
+    for rule in rules:
+        ref = rule["ref"]
+        seen[ref] = seen.get(ref, 0) + 1
+        if seen[ref] > 1:
+            ref = f"{ref}_{seen[ref]}"
+        rule_attributes.append(
+            [
+                ("ref", hcl_string(ref)),
+                ("description", hcl_string(rule["description"])),
+                ("expression", hcl_string(rule["expression"])),
+                ("action", hcl_string(rule["action"])),
+                ("enabled", "true" if rule["enabled"] else "false"),
+            ]
+        )
+
+    lines = []
+    if options.variable:
+        lines += [
+            f"variable {hcl_string(options.variable)} {{",
+            '  description = "ID of the Cloudflare zone the custom rules apply to"',
+            "  type        = string",
+            "}",
+            "",
+        ]
+    lines.append(f'resource "cloudflare_ruleset" {hcl_string(options.resource_name)} {{')
+    lines += _attributes(
+        [
+            ("zone_id", options.zone_id),
+            ("name", hcl_string(options.ruleset_name)),
+            ("description", hcl_string("Converted from Sigma rules by pySigma-backend-cloudflare")),
+            ("kind", '"zone"'),
+            ("phase", '"http_request_firewall_custom"'),
+        ],
+        "  ",
+    )
+    if options.provider >= 5:
+        lines.append("")
+        if not rule_attributes:
+            lines.append("  rules = []")
+        else:
+            lines.append("  rules = [")
+            for attributes in rule_attributes:
+                lines.append("    {")
+                lines += _attributes(attributes, "      ")
+                lines.append("    },")
+            lines.append("  ]")
+    else:
+        for attributes in rule_attributes:
+            lines.append("")
+            lines.append("  rules {")
+            lines += _attributes(attributes, "    ")
+            lines.append("  }")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
