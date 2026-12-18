@@ -1,6 +1,6 @@
 [project]
 name = "pysigma-backend-cloudflare"
-version = "0.1.0"
+version = "0.2.0"
 description = "pySigma backend for the Cloudflare Rules language (WAF custom rules)"
 readme = "README.md"
 license = "MIT"

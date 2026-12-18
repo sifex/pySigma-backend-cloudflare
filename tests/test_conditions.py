@@ -196,7 +196,7 @@ def test_default_format_is_a_list_of_expressions():
 
 
 @pytest.mark.parametrize(
-    "action", ["log", "block", "managed_challenge", "js_challenge", "challenge", "skip"]
+    "action", ["log", "block", "managed_challenge", "js_challenge", "challenge"]
 )
 def test_rule_format(action):
     output = convert(RULE, "rule", rule_action=action)
@@ -205,6 +205,7 @@ def test_rule_format(action):
         "description": "Block sqlmap",
         "enabled": True,
         "expression": 'lower(http.user_agent) contains "sqlmap"',
+        "ref": "3e6ae2a3-2b0c-4e4f-9d67-6f2b1d3b8f30",
     }
 
 

@@ -110,7 +110,7 @@ def test_one_rule_per_sigma_rule():
     assert literals(output, "description") == ['"SQLmap user agent"', '"Path traversal"']
 
 
-@pytest.mark.parametrize("action", ["block", "managed_challenge", "js_challenge", "log", "skip"])
+@pytest.mark.parametrize("action", ["block", "managed_challenge", "js_challenge", "log"])
 def test_action(action):
     assert literals(convert(rules(SQLMAP), rule_action=action), "action") == [f'"{action}"']
 

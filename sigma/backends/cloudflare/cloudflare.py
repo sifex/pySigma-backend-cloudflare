@@ -86,6 +86,12 @@ STRING, ARRAY, INTEGER, IP, BOOLEAN = "string", "array", "integer", "ip", "boole
 MAX_EXPRESSION_LENGTH = 4096
 MAX_REGEXES = 64
 
+# Actions of WAF custom rules (the http_request_firewall_custom phase). "skip"
+# also needs action_parameters, which the backend doesn't write.
+CUSTOM_RULE_ACTIONS = ("block", "challenge", "js_challenge", "managed_challenge", "log")
+# Rule attribute that sets a rule's action, e.g. "cloudflare_action: block".
+ACTION_ATTRIBUTE = "cloudflare_action"
+
 
 def escape_string(value: str) -> str:
     """Escape a value for a double-quoted Rules language string literal.
@@ -308,7 +314,9 @@ class CloudflareBackend(TextQueryBackend):
         # exposes as the full URI.
         self.keyword_field: str = backend_options.get("keyword_field", "http.request.full_uri")
         # Action of the custom rule emitted by the "rule" output format.
-        self.rule_action: str = backend_options.get("rule_action", "log")
+        self.rule_action: str = check_action(
+            backend_options.get("rule_action", "log"), "rule_action"
+        )
         # Longest expression to emit (UTF-8 bytes), and most regular expressions
         # (matches operators) per expression; 0 turns a check off.
         self.max_expression_length: int = self._int_option(
@@ -762,6 +770,30 @@ class CloudflareBackend(TextQueryBackend):
     def rule_description(rule: SigmaRule | SigmaCorrelationRule) -> str:
         return (rule.title or str(rule.id or "Sigma rule"))[:500]
 
+    def rule_action_for(self, rule: SigmaRule | SigmaCorrelationRule) -> str:
+        """The rule's own action (its cloudflare_action attribute), else rule_action."""
+        action = (getattr(rule, "custom_attributes", None) or {}).get(ACTION_ATTRIBUTE)
+        if action is None:
+            return self.rule_action
+        return check_action(action, ACTION_ATTRIBUTE, source=getattr(rule, "source", None))
+
+    def custom_rule(
+        self, rule: SigmaRule | SigmaCorrelationRule, query: str, index: int
+    ) -> dict[str, Any]:
+        """A custom rule for the Rulesets API: action, description, enabled, expression, ref.
+
+        The ref is the Sigma rule's id, or its title if it has none, so the rule
+        keeps its identity in Cloudflare when it is edited.
+        """
+        base = str(rule.id) if rule.id else slug(rule.title or "") or "sigma_rule"
+        return {
+            "action": self.rule_action_for(rule),
+            "description": self.rule_description(rule),
+            "enabled": True,
+            "expression": query,
+            "ref": base if index == 0 else f"{base}_{index + 1}",
+        }
+
     def finalize_query_terraform(
         self,
         rule: SigmaRule | SigmaCorrelationRule,
@@ -769,14 +801,7 @@ class CloudflareBackend(TextQueryBackend):
         index: int,
         state: ConversionState,
     ) -> dict[str, Any]:
-        base = str(rule.id) if rule.id else slug(rule.title or "") or "sigma_rule"
-        return {
-            "ref": base if index == 0 else f"{base}_{index + 1}",
-            "description": self.rule_description(rule),
-            "expression": query,
-            "action": self.rule_action,
-            "enabled": True,
-        }
+        return self.custom_rule(rule, query, index)
 
     def finalize_output_terraform(self, queries: list[dict[str, Any]]) -> str:
         return render_terraform(queries, self.terraform)
@@ -788,15 +813,10 @@ class CloudflareBackend(TextQueryBackend):
         index: int,
         state: ConversionState,
     ) -> dict[str, Any]:
-        return {
-            "action": self.rule_action,
-            "description": self.rule_description(rule),
-            "enabled": True,
-            "expression": query,
-        }
+        return self.custom_rule(rule, query, index)
 
     def finalize_output_rule(self, queries: list[dict[str, Any]]) -> str:
-        return "\n".join(json.dumps(q, indent=2) for q in queries)
+        return "\n".join(json.dumps(q, indent=2) for q in unique_refs(queries))
 
 
 # ── Terraform ─────────────────────────────────────────────────────────────────
@@ -828,6 +848,28 @@ def hcl_string(value: str) -> str:
         else:
             out.append(char)
     return '"' + "".join(out) + '"'
+
+
+def check_action(value: Any, option: str, source: Any = None) -> str:
+    """A custom rule action, or an error naming the allowed ones."""
+    action = str(value).strip().lower()
+    if action not in CUSTOM_RULE_ACTIONS:
+        raise SigmaFeatureNotSupportedByBackendError(
+            f"{option} must be one of {', '.join(CUSTOM_RULE_ACTIONS)}, not {value!r}.",
+            source=source,
+        )
+    return action
+
+
+def unique_refs(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of the rules with refs made unique, as Cloudflare requires in a ruleset."""
+    seen: dict[str, int] = {}
+    out = []
+    for rule in rules:
+        ref = rule["ref"]
+        seen[ref] = seen.get(ref, 0) + 1
+        out.append({**rule, "ref": ref if seen[ref] == 1 else f"{ref}_{seen[ref]}"})
+    return out
 
 
 def slug(text: str) -> str:
@@ -905,16 +947,11 @@ def render_terraform(rules: list[dict[str, Any]], options: TerraformOptions) -> 
 
     Rule refs are made unique: Cloudflare requires it within a ruleset.
     """
-    seen: dict[str, int] = {}
     rule_attributes = []
-    for rule in rules:
-        ref = rule["ref"]
-        seen[ref] = seen.get(ref, 0) + 1
-        if seen[ref] > 1:
-            ref = f"{ref}_{seen[ref]}"
+    for rule in unique_refs(rules):
         rule_attributes.append(
             [
-                ("ref", hcl_string(ref)),
+                ("ref", hcl_string(rule["ref"])),
                 ("description", hcl_string(rule["description"])),
                 ("expression", hcl_string(rule["expression"])),
                 ("action", hcl_string(rule["action"])),

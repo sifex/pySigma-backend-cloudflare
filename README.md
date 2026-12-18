@@ -129,7 +129,7 @@ nested arrays, maps of integers) fail with an error that names the type.
 | Backend option | Default | Effect |
 | --- | --- | --- |
 | `keyword_field` | `http.request.full_uri` | Field searched by keywords (values without a field). |
-| `rule_action` | `log` | Action of the custom rule in the `rule` output format. |
+| `rule_action` | `log` | Action of rules without a `cloudflare_action` attribute, in the `rule` and `terraform` formats: `block`, `challenge`, `js_challenge`, `managed_challenge` or `log`. |
 | `max_expression_length` | `4096` | Longest expression allowed, in UTF-8 bytes. `0` turns the check off. |
 | `max_regexes` | `64` | Most regular expressions (`matches`) per expression. `0` turns the check off. |
 
@@ -158,13 +158,57 @@ changed with the options above.
     "action": "log",
     "description": "Path traversal in the query string",
     "enabled": true,
-    "expression": "…"
+    "expression": "…",
+    "ref": "7b0f3f4e-2d6a-4c1e-9f2b-3a5d8c9e1f20"
   }
   ```
+
+  Several rules are written as a stream of JSON objects, one per rule
+  (`jq -s` reads them into an array).
 
 - `terraform`: a [`cloudflare_ruleset`](https://registry.terraform.io/providers/cloudflare/cloudflare/latest/docs/resources/ruleset)
   resource for the Cloudflare Terraform provider, with one custom rule per Sigma
   rule (see [Terraform](#terraform)).
+
+## Actions per rule
+
+The `rule` and `terraform` formats take each rule's action from its
+`cloudflare_action` attribute, and fall back to the `rule_action` option:
+
+```yaml
+title: SQLmap user agent
+cloudflare_action: block
+logsource:
+    category: webserver
+detection:
+    …
+```
+
+So one run can convert rules with different actions, for example a folder of
+rules to block and a folder to log, into one ruleset:
+
+```sh
+sigma convert -t cloudflare -f terraform rules/block rules/log > sigma_rules.tf
+```
+
+The attribute can also come from a processing pipeline instead of the rule
+files, for example by tag:
+
+```yaml
+# actions.yml: sigma convert -t cloudflare -p actions.yml -f terraform rules/
+name: Cloudflare actions
+priority: 50
+transformations:
+  - type: set_custom_attribute
+    attribute: cloudflare_action
+    value: block
+    rule_conditions:
+      - type: tag
+        tag: attack.initial-access
+```
+
+Each rule also gets a `ref`: the Sigma rule's `id`, or its title if it has none,
+made unique within the output.
 
 ## Terraform
 
@@ -206,7 +250,8 @@ that ruleset first, or put your other custom rules in the same Terraform
 configuration.
 
 Each rule's `ref` is the Sigma rule's `id` (or its title, if it has none), so a
-rule keeps its identity in Cloudflare when it is edited. Rules that fail to
+rule keeps its identity in Cloudflare when it is edited, and its action comes
+from its `cloudflare_action` attribute (see [Actions per rule](#actions-per-rule)). Rules that fail to
 convert are left out; sigma-cli reports them.
 
 | Backend option | Default | Effect |
@@ -224,7 +269,9 @@ Strings are escaped for HCL, including `${` and `%{`, so values such as
 ## Limitations
 
 - `matches` (regular expressions) needs a Business or Enterprise plan, and the
-  `log` action an Enterprise plan. Use `rule_action` to choose another action.
+  `log` action an Enterprise plan. Use `rule_action` or `cloudflare_action` to
+  choose another action. The `skip` action isn't supported, since it needs
+  `action_parameters`.
 - Response fields such as `http.response.code` exist only in response phases,
   not in WAF custom rules on the request.
 - Regular expressions use Rust's `regex` syntax. Rules that use lookaround,
