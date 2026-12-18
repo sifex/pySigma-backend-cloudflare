@@ -1,0 +1,35 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.10"
+            pysigma: "pysigma>=1.0,<2"
+          - python: "3.12"
+            pysigma: "pysigma>=1.0,<2"
+          - python: "3.12"
+            pysigma: "pysigma>=2.0,<3"
+          - python: "3.13"
+            pysigma: "pysigma>=2.0,<3"
+    name: Python ${{ matrix.python }}, ${{ matrix.pysigma }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: pip install "${{ matrix.pysigma }}" -e '.[test]'
+      - name: Test
+        run: pytest -v
