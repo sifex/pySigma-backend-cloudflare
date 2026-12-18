@@ -1,8 +1,9 @@
 name: Release
 
 # Publishing a GitHub release builds the package and uploads it to PyPI with
-# trusted publishing: add this repository and workflow as a trusted publisher
-# for pysigma-backend-cloudflare on pypi.org first.
+# trusted publishing: add this repository, workflow (release.yml) and
+# environment (pypi) as a trusted publisher of pysigma-backend-cloudflare on
+# pypi.org first.
 on:
   release:
     types: [published]
@@ -15,17 +16,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
       - name: Check the tag matches the version
         run: |
-          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          version=$(uv version --short)
           test "${GITHUB_REF_NAME#v}" = "$version" || { echo "Tag $GITHUB_REF_NAME does not match version $version"; exit 1; }
       - name: Test
-        run: pip install -e '.[test]' && pytest
+        run: uv run --frozen pytest
       - name: Build
-        run: pip install build && python -m build
+        run: uv build
+      - name: Smoke-test the wheel
+        run: |
+          uv run --isolated --no-project --with dist/*.whl python -c \
+            "from sigma.plugins import InstalledSigmaPlugins as P; assert 'cloudflare' in P.autodiscover().backends"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -42,4 +45,5 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: astral-sh/setup-uv@v6
+      - run: uv publish --trusted-publishing always

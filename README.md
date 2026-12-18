@@ -120,6 +120,18 @@ Cloudflare would reject. Add your own mappings with a processing pipeline.
 | --- | --- | --- |
 | `keyword_field` | `http.request.full_uri` | Field searched by keywords (values without a field). |
 | `rule_action` | `log` | Action of the custom rule in the `rule` output format. |
+| `max_expression_length` | `4096` | Longest expression allowed, in UTF-8 bytes. `0` turns the check off. |
+
+Set options with sigma-cli's `-O`, e.g. `-O max_expression_length=8192`.
+
+## Expression length
+
+Cloudflare rejects expressions longer than 4,096 characters. The backend checks
+every converted rule and fails it with an error that names the rule, rather than
+producing an expression the API would reject. The length is counted in UTF-8
+bytes, so non-ASCII characters count more than once. Value lists are written as
+`in {…}` sets where possible, which keeps long lists short. If your plan allows
+longer expressions, raise the limit with `max_expression_length`.
 
 ## Output formats
 
@@ -142,17 +154,40 @@ Cloudflare would reject. Add your own mappings with a processing pipeline.
   `log` action an Enterprise plan. Use `rule_action` to choose another action.
 - Response fields such as `http.response.code` exist only in response phases,
   not in WAF custom rules on the request.
-- Cloudflare limits an expression to 4,096 characters.
+- Regular expressions use Rust's `regex` syntax. Rules that use lookaround,
+  backreferences, atomic groups, conditionals, `\Z`, `\h`, `\R`, `\Q…\E`,
+  octal escapes and other PCRE-only constructs fail with an error naming the
+  construct. Possessive quantifiers (`a++`) are also rejected, because Rust reads
+  them as nested repetition.
+- `lower()` changes only ASCII letters, so non-ASCII values (`É`) are matched
+  case-sensitively.
 - Field references (`fieldref`) and correlation rules are not supported.
 
 ## Development
 
+The project uses [uv](https://docs.astral.sh/uv/):
+
 ```sh
-pip install -e '.[test]'
-pytest
+uv sync
+uv run pytest
+uv run ruff check && uv run ruff format --check
 ```
 
-CI runs the tests against pySigma 1.x and 2.x. Publishing a GitHub release
+The tests check every generated expression in two ways: with a parser and type
+checker for the Rules language (`tests/rules_language.py`), and with Cloudflare's
+open-source [wirefilter](https://crates.io/crates/wirefilter-engine) engine, which
+parses the expressions and compiles their regular expressions with Rust's `regex`
+crate. To run the wirefilter checks, build the checker once (needs Rust):
+
+```sh
+cargo build --release --manifest-path tests/wirefilter/Cargo.toml
+```
+
+Without it those checks are skipped; set `REQUIRE_WIREFILTER=1` to make them
+mandatory, as CI does. Property-based tests (Hypothesis) compare the matching
+behaviour of generated expressions with Sigma's semantics.
+
+CI runs the tests on Python 3.10–3.13 against pySigma 1.x and 2.x. Publishing a GitHub release
 uploads the package to PyPI (see `.github/workflows/release.yml`).
 
 ## License

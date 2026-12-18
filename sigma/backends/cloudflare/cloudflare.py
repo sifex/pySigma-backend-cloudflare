@@ -17,7 +17,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-from typing import Any, ClassVar, Dict, List, Optional, Tuple, Union
+from typing import Any, ClassVar
 
 from sigma.conditions import (
     ConditionAND,
@@ -31,21 +31,19 @@ from sigma.conversion.deferred import DeferredQueryExpression
 from sigma.conversion.state import ConversionState
 from sigma.correlations import SigmaCorrelationRule
 from sigma.exceptions import SigmaFeatureNotSupportedByBackendError
-from sigma.pipelines.cloudflare import cloudflare_waf_pipeline
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaRule
 from sigma.types import (
     CompareOperators,
-    SigmaBool,
     SigmaCasedString,
-    SigmaCIDRExpression,
     SigmaCompareExpression,
-    SigmaNumber,
     SigmaRegularExpression,
     SigmaRegularExpressionFlag,
     SigmaString,
     SpecialChars,
 )
+
+from sigma.pipelines.cloudflare import cloudflare_waf_pipeline
 
 # ── Field typing ──────────────────────────────────────────────────────────────
 #
@@ -137,6 +135,9 @@ _W3C_HEADER_RE = re.compile(r"^cs\((?P<header>[A-Za-z0-9_-]+)\)$")
 
 STRING, ARRAY, INTEGER, IP, BOOLEAN = "string", "array", "integer", "ip", "boolean"
 
+# Cloudflare rejects rule expressions longer than this.
+MAX_EXPRESSION_LENGTH = 4096
+
 
 def escape_string(value: str) -> str:
     """Escape a value for a double-quoted Rules language string literal.
@@ -153,6 +154,98 @@ def escape_string(value: str) -> str:
         else:
             out.append(c)
     return "".join(out)
+
+
+def ascii_lower(value: str) -> str:
+    """Lower-case like Cloudflare's lower(): only ASCII letters change."""
+    return value.translate(_ASCII_LOWER)
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+# Group prefixes Rust's regex crate (Cloudflare's matches operator) rejects.
+_UNSUPPORTED_GROUPS = [
+    ("(?=", "look-ahead (?=…)"),
+    ("(?!", "negative look-ahead (?!…)"),
+    ("(?<=", "look-behind (?<=…)"),
+    ("(?<!", "negative look-behind (?<!…)"),
+    ("(?>", "atomic groups (?>…)"),
+    ("(?(", "conditionals (?(…)…)"),
+    ("(?P=", "named backreferences (?P=name)"),
+    ("(?#", "comments (?#…)"),
+    ("(?'", "named groups written (?'name'…), use (?P<name>…)"),
+]
+
+# Escapes Rust's regex crate rejects (PCRE has them), by escaped character.
+_UNSUPPORTED_ESCAPES = {
+    **{d: "backreferences and octal escapes (\\1, \\0)" for d in "0123456789"},
+    "k": "named backreferences (\\k<name>)",
+    "Z": "\\Z (use \\z or $)",
+    "G": "\\G",
+    "K": "\\K",
+    "R": "\\R",
+    "X": "\\X",
+    "C": "\\C",
+    "N": "\\N",
+    "h": "\\h and \\H",
+    "H": "\\h and \\H",
+    "e": "\\e (use \\x1b)",
+    "c": "control escapes (\\cX)",
+    "Q": "quoting (\\Q…\\E)",
+    "E": "quoting (\\Q…\\E)",
+}
+
+_MISSING_MINIMUM = re.compile(r"\{,\d")
+
+
+def unsupported_regex_feature(regex: str) -> str | None:
+    """Name a construct Cloudflare's regex engine (Rust regex) rejects, if any.
+
+    Rust's regex crate guarantees linear-time matching, so it has no
+    look-around, backreferences, atomic groups or possessive quantifiers, and
+    it lacks several PCRE escapes. ``a++`` parses in Rust, but as the nested
+    repetition ``(a+)+``, so possessive quantifiers are rejected too.
+    """
+    i, in_class = 0, False
+    while i < len(regex):
+        c = regex[i]
+        if c == "\\":
+            unsupported = _UNSUPPORTED_ESCAPES.get(regex[i + 1 : i + 2])
+            if unsupported:
+                return unsupported
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            i += 1
+            if regex[i : i + 1] == "^":
+                i += 1
+            if regex[i : i + 1] == "]":  # "[]…]": a literal "]"
+                i += 1
+            continue
+        elif c == "(":
+            for prefix, name in _UNSUPPORTED_GROUPS:
+                if regex.startswith(prefix, i):
+                    return name
+        elif c in "*+?}" and regex[i + 1 : i + 2] == "+":
+            return "possessive quantifiers (*+, ++, ?+)"
+        elif c == "{" and _MISSING_MINIMUM.match(regex, i):
+            return "repetitions without a minimum ({,n}), use {0,n}"
+        i += 1
+    return None
+
+
+def plain_text(value: Any) -> str:
+    """The literal text of a value without wildcards.
+
+    ``str(SigmaString)`` re-escapes ``*``, ``?`` and ``\\``, so the string
+    parts are joined instead. Other values (numbers) use ``str``.
+    """
+    if isinstance(value, SigmaString):
+        return "".join(part for part in value.s if isinstance(part, str))
+    return str(value)
 
 
 def quote(value: str) -> str:
@@ -173,7 +266,7 @@ class CloudflareBackend(TextQueryBackend):
 
     name: ClassVar[str] = "Cloudflare Rules language"
     identifier: ClassVar[str] = "cloudflare"
-    formats: ClassVar[Dict[str, str]] = {
+    formats: ClassVar[dict[str, str]] = {
         "default": "Plain Rules language expression",
         "rule": "Custom rule as JSON, ready for the Rulesets API",
     }
@@ -182,7 +275,7 @@ class CloudflareBackend(TextQueryBackend):
     backend_processing_pipeline: ClassVar[ProcessingPipeline] = cloudflare_waf_pipeline()
 
     # Precedence in the Rules language: not > and > xor > or.
-    precedence: ClassVar[Tuple[type, type, type]] = (ConditionNOT, ConditionAND, ConditionOR)
+    precedence: ClassVar[tuple[type, type, type]] = (ConditionNOT, ConditionAND, ConditionOR)
     group_expression: ClassVar[str] = "({expr})"
     token_separator: ClassVar[str] = " "
     or_token: ClassVar[str] = "or"
@@ -197,18 +290,22 @@ class CloudflareBackend(TextQueryBackend):
 
     re_expression: ClassVar[str] = "{field} matches {regex}"
     re_flag_prefix: ClassVar[bool] = True
-    re_flags: ClassVar[Dict[SigmaRegularExpressionFlag, str]] = {
+    re_flags: ClassVar[dict[SigmaRegularExpressionFlag, str]] = {
         SigmaRegularExpressionFlag.IGNORECASE: "i",
         SigmaRegularExpressionFlag.MULTILINE: "m",
         SigmaRegularExpressionFlag.DOTALL: "s",
     }
 
-    compare_operators: ClassVar[Dict[CompareOperators, str]] = {
+    compare_operators: ClassVar[dict[CompareOperators, str]] = {
         CompareOperators.LT: "lt",
         CompareOperators.LTE: "le",
         CompareOperators.GT: "gt",
         CompareOperators.GTE: "ge",
     }
+
+    # Declared so that pySigma calls convert_condition_field_not_exists for
+    # "exists: false" instead of negating the exists expression.
+    field_not_exists_expression: ClassVar[str] = "{field}"
 
     # "a or b or c" on one field becomes "field in {a b c}".
     convert_or_as_in: ClassVar[bool] = True
@@ -220,7 +317,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def __init__(
         self,
-        processing_pipeline: Optional[ProcessingPipeline] = None,
+        processing_pipeline: ProcessingPipeline | None = None,
         collect_errors: bool = False,
         **backend_options: Any,
     ):
@@ -231,10 +328,19 @@ class CloudflareBackend(TextQueryBackend):
         self.keyword_field: str = backend_options.get("keyword_field", "http.request.full_uri")
         # Action of the custom rule emitted by the "rule" output format.
         self.rule_action: str = backend_options.get("rule_action", "log")
+        # Longest expression to emit (UTF-8 bytes); 0 turns the check off.
+        # Options from sigma-cli (-O name=value) arrive as strings.
+        max_length = backend_options.get("max_expression_length", MAX_EXPRESSION_LENGTH)
+        try:
+            self.max_expression_length: int = int(max_length)
+        except (TypeError, ValueError):
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"max_expression_length must be a whole number, not {max_length!r}."
+            ) from None
 
     # ── Fields ────────────────────────────────────────────────────────────────
 
-    def resolve_field(self, field: Optional[str]) -> Tuple[str, str]:
+    def resolve_field(self, field: str | None) -> tuple[str, str]:
         """Return the Rules language spelling of a field and its type.
 
         Raises an error for names that are not Cloudflare fields, which usually
@@ -278,7 +384,7 @@ class CloudflareBackend(TextQueryBackend):
         return name, STRING
 
     @staticmethod
-    def _lhs(field: str, kind: str, func: Optional[str] = None) -> str:
+    def _lhs(field: str, kind: str, func: str | None = None) -> str:
         """Left-hand side of a comparison, optionally wrapped in a function.
 
         Array elements are unpacked: ``lower(f[*])[*]``, to be used in ``any()``.
@@ -294,14 +400,18 @@ class CloudflareBackend(TextQueryBackend):
     # ── Strings ───────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _plain(value: SigmaString) -> Optional[str]:
+    def _plain(value: SigmaString) -> str | None:
         """The value as plain text, or None if it contains wildcards."""
-        return None if value.contains_special() else str(value)
+        return None if value.contains_special() else plain_text(value)
 
-    def _string_condition(self, field: Optional[str], value: SigmaString, cased: bool) -> str:
+    def _string_condition(self, field: str | None, value: SigmaString, cased: bool) -> str:
         name, kind = self.resolve_field(field)
         if kind in (INTEGER, IP, BOOLEAN):
-            return self._typed_condition(name, kind, str(value), value)
+            if value.contains_special():
+                raise SigmaFeatureNotSupportedByBackendError(
+                    f"Field '{name}' is typed ({kind}): wildcards can't be used on it."
+                )
+            return self._typed_condition(name, kind, plain_text(value), value)
 
         # Strip leading/trailing "*" to detect contains/startswith/endswith.
         starts = value.startswith(SpecialChars.WILDCARD_MULTI)
@@ -310,7 +420,7 @@ class CloudflareBackend(TextQueryBackend):
         plain = self._plain(inner)
 
         lhs_lower = self._lhs(name, kind, None if cased else "lower")
-        literal = (lambda s: quote(s)) if cased else (lambda s: quote(s.lower()))
+        literal = (lambda s: quote(s)) if cased else (lambda s: quote(ascii_lower(s)))
 
         if plain is not None and plain != "":
             if starts and ends:
@@ -368,10 +478,10 @@ class CloudflareBackend(TextQueryBackend):
         if kind == IP:
             try:
                 network = ipaddress.ip_network(raw, strict=False)
-            except ValueError:
+            except ValueError as err:
                 raise SigmaFeatureNotSupportedByBackendError(
                     f"Field '{name}' is an IP address, '{original}' is not an IP address or CIDR."
-                )
+                ) from err
             if "/" not in raw:
                 return f"{name} eq {network.network_address}"
             return f"{name} in {{{network}}}"
@@ -393,17 +503,17 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_eq_val_str(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         return self._string_condition(cond.field, cond.value, cased=False)
 
     def convert_condition_field_eq_val_str_case_sensitive(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         return self._string_condition(cond.field, cond.value, cased=True)
 
     def convert_condition_val_str(
         self, cond: ConditionValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         """Keywords: search the configured keyword field (default: the full URI)."""
         value = cond.value
         # Keywords match anywhere in the event, so they are "contains" matches.
@@ -417,7 +527,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_val_num(
         self, cond: ConditionValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         value = SigmaString("*" + str(cond.value) + "*")
         return self._string_condition(self.keyword_field, value, cased=False)
 
@@ -425,10 +535,10 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_eq_val_num(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind == INTEGER:
-            return f"{name} eq {cond.value}"
+            return self._typed_condition(name, kind, str(cond.value), cond.value)
         if kind in (IP, BOOLEAN):
             return self._typed_condition(name, kind, str(cond.value), cond.value)
         # Numbers on string fields (e.g. a query parameter) are compared as text.
@@ -436,7 +546,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_eq_val_bool(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind != BOOLEAN:
             raise SigmaFeatureNotSupportedByBackendError(
@@ -446,7 +556,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_eq_val_cidr(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind != IP:
             raise SigmaFeatureNotSupportedByBackendError(
@@ -456,29 +566,37 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_compare_op_val(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind != INTEGER:
             raise SigmaFeatureNotSupportedByBackendError(
                 f"Comparison operators need an Integer field, '{name}' is not one."
             )
         value: SigmaCompareExpression = cond.value
-        op = self.compare_operators.get(value.op)
-        if op is None:  # NEQ
-            return f"{name} ne {value.number}"
-        return f"{name} {op} {value.number}"
+        number = str(value.number)
+        if not re.fullmatch(r"-?\d+", number):
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"Field '{name}' is an Integer, '{number}' is not a whole number."
+            )
+        op = self.compare_operators.get(value.op, "ne")  # NEQ
+        return f"{name} {op} {number}"
 
     # ── Regular expressions ───────────────────────────────────────────────────
 
     def convert_condition_field_eq_val_re(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind not in (STRING, ARRAY):
             raise SigmaFeatureNotSupportedByBackendError(
                 f"Regular expressions need a String field, '{name}' is not one."
             )
         regex: SigmaRegularExpression = cond.value
+        unsupported = unsupported_regex_feature(str(regex.regexp))
+        if unsupported:
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"Cloudflare's regular expressions (Rust regex syntax) don't support {unsupported}."
+            )
         flags = "".join(sorted(self.re_flags[f] for f in regex.flags))
         pattern = (f"(?{flags})" if flags else "") + str(regex.regexp)
         return self._wrap(f"{self._lhs(name, kind)} matches {quote_regex(pattern)}", kind)
@@ -487,7 +605,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_val_re(
         self, cond: ConditionValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         return self.convert_condition_field_eq_val_re(
             ConditionFieldEqualsValueExpression(self.keyword_field, cond.value), state
         )
@@ -496,7 +614,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_eq_val_null(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind == ARRAY:
             # No values for this header/argument/cookie.
@@ -509,7 +627,7 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_exists(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.field)
         if kind == ARRAY:
             return f"len({name}) gt 0"
@@ -521,12 +639,12 @@ class CloudflareBackend(TextQueryBackend):
 
     def convert_condition_field_not_exists(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         return self.convert_condition_field_eq_val_null(cond, state)
 
     def convert_condition_field_eq_field(
         self, cond: ConditionFieldEqualsValueExpression, state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+    ) -> str | DeferredQueryExpression:
         raise SigmaFeatureNotSupportedByBackendError(
             "Comparing two fields (fieldref modifier) is not supported by the Cloudflare backend."
         )
@@ -534,7 +652,7 @@ class CloudflareBackend(TextQueryBackend):
     # ── In-lists ──────────────────────────────────────────────────────────────
 
     def decide_convert_condition_as_in_expression(
-        self, cond: Union[ConditionOR, ConditionAND], state: ConversionState
+        self, cond: ConditionOR | ConditionAND, state: ConversionState
     ) -> bool:
         if not super().decide_convert_condition_as_in_expression(cond, state):
             return False
@@ -546,12 +664,12 @@ class CloudflareBackend(TextQueryBackend):
         if kind == STRING:
             # One casing for the whole list, and no empty strings (eq "" is clearer).
             cased = {isinstance(v, SigmaCasedString) for v in values}
-            return len(cased) == 1 and all(str(v) != "" for v in values)
+            return len(cased) == 1 and all(plain_text(v) != "" for v in values)
         if kind == INTEGER:
-            return all(re.fullmatch(r"-?\d+", str(v).strip()) for v in values)
+            return all(re.fullmatch(r"-?\d+", plain_text(v).strip()) for v in values)
         try:  # IP
             for v in values:
-                ipaddress.ip_network(str(v).strip(), strict=False)
+                ipaddress.ip_network(plain_text(v).strip(), strict=False)
         except ValueError:
             return False
         return True
@@ -565,31 +683,62 @@ class CloudflareBackend(TextQueryBackend):
         return super().convert_condition_group(cond, state)
 
     def convert_condition_as_in_expression(
-        self, cond: Union[ConditionOR, ConditionAND], state: ConversionState
-    ) -> Union[str, DeferredQueryExpression]:
+        self, cond: ConditionOR | ConditionAND, state: ConversionState
+    ) -> str | DeferredQueryExpression:
         name, kind = self.resolve_field(cond.args[0].field)
         values = [arg.value for arg in cond.args]
         if kind == INTEGER:
-            items = [str(int(str(v).strip())) for v in values]
+            items = [str(int(plain_text(v).strip())) for v in values]
             lhs = name
         elif kind == IP:
-            items = [self._ip_literal(str(v).strip()) for v in values]
+            items = [self._ip_literal(plain_text(v).strip()) for v in values]
             lhs = name
         else:
             cased = isinstance(values[0], SigmaCasedString)
-            items = [quote(str(v) if cased else str(v).lower()) for v in values]
+            items = [quote(plain_text(v) if cased else ascii_lower(plain_text(v))) for v in values]
             lhs = name if cased else f"lower({name})"
         return f"{lhs} in {{{' '.join(items)}}}"
 
     # ── Output ────────────────────────────────────────────────────────────────
 
+    def finalize_query(
+        self,
+        rule: SigmaRule | SigmaCorrelationRule,
+        query: Any,
+        index: int,
+        state: ConversionState,
+        output_format: str,
+    ) -> Any:
+        if isinstance(query, str):
+            self.check_expression_length(query, rule)
+        return super().finalize_query(rule, query, index, state, output_format)
+
+    def check_expression_length(
+        self, expression: str, rule: SigmaRule | SigmaCorrelationRule | None = None
+    ) -> None:
+        """Fail on expressions Cloudflare would reject as too long.
+
+        Counted in UTF-8 bytes, which is never less than the character count,
+        so the check holds whichever unit Cloudflare counts in.
+        """
+        if self.max_expression_length <= 0:
+            return
+        length = len(expression.encode("utf-8"))
+        if length > self.max_expression_length:
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"The expression is {length} characters long; Cloudflare allows at most"
+                f" {self.max_expression_length}. Split the rule into several rules, or set"
+                " the max_expression_length option if your plan allows longer expressions.",
+                source=getattr(rule, "source", None),
+            )
+
     def finalize_query_rule(
         self,
-        rule: Union[SigmaRule, SigmaCorrelationRule],
+        rule: SigmaRule | SigmaCorrelationRule,
         query: str,
         index: int,
         state: ConversionState,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         description = rule.title or str(rule.id or "Sigma rule")
         return {
             "action": self.rule_action,
@@ -598,5 +747,5 @@ class CloudflareBackend(TextQueryBackend):
             "expression": query,
         }
 
-    def finalize_output_rule(self, queries: List[Dict[str, Any]]) -> str:
+    def finalize_output_rule(self, queries: list[dict[str, Any]]) -> str:
         return "\n".join(json.dumps(q, indent=2) for q in queries)

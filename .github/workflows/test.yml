@@ -9,27 +9,40 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv lock --check
+      - run: uv run --frozen ruff check
+      - run: uv run --frozen ruff format --check
+
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python: "3.10"
-            pysigma: "pysigma>=1.0,<2"
-          - python: "3.12"
-            pysigma: "pysigma>=1.0,<2"
-          - python: "3.12"
-            pysigma: "pysigma>=2.0,<3"
-          - python: "3.13"
-            pysigma: "pysigma>=2.0,<3"
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        pysigma: ["pysigma>=1.0,<2", "pysigma>=2.0,<3"]
     name: Python ${{ matrix.python }}, ${{ matrix.pysigma }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tests/wirefilter
+      # Cloudflare's wirefilter engine, used by the tests marked "wirefilter".
+      - name: Build the wirefilter checker
+        run: cargo build --release --locked --manifest-path tests/wirefilter/Cargo.toml
       - name: Install
-        run: pip install "${{ matrix.pysigma }}" -e '.[test]'
+        run: |
+          uv sync --frozen
+          uv pip install "${{ matrix.pysigma }}"
       - name: Test
-        run: pytest -v
+        run: uv run --no-sync pytest --cov --cov-report=term
+        env:
+          REQUIRE_WIREFILTER: "1"

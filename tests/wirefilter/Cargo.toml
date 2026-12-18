@@ -1,0 +1,10 @@
+[package]
+name = "wirefilter-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Parses Cloudflare Rules language expressions with Cloudflare's wirefilter engine"
+
+[dependencies]
+# Cloudflare's open-source Rules language engine, last published release.
+wirefilter-engine = "=0.6.1"
