@@ -129,7 +129,9 @@ nested arrays, maps of integers) fail with an error that names the type.
 | Backend option | Default | Effect |
 | --- | --- | --- |
 | `keyword_field` | `http.request.full_uri` | Field searched by keywords (values without a field). |
-| `rule_action` | `log` | Action of rules without a `cloudflare_action` attribute, in the `rule` and `terraform` formats: `block`, `challenge`, `js_challenge`, `managed_challenge` or `log`. |
+| `rule_action` | `log` | Action of rules without a `cloudflare_action` attribute, in the `rule` and `terraform` formats: `block`, `challenge`, `js_challenge`, `managed_challenge`, `log` or `skip`. |
+| `skip` | | What skip rules skip, unless a rule sets `cloudflare_skip`: a comma-separated list (see [Skip rules](#skip-rules)). |
+| `skip_logging` | | Whether skip rules log matching requests, unless a rule sets `cloudflare_skip_logging`. Cloudflare logs them by default. |
 | `max_expression_length` | `4096` | Longest expression allowed, in UTF-8 bytes. `0` turns the check off. |
 | `max_regexes` | `64` | Most regular expressions (`matches`) per expression. `0` turns the check off. |
 
@@ -210,6 +212,39 @@ transformations:
 Each rule also gets a `ref`: the Sigma rule's `id`, or its title if it has none,
 made unique within the output.
 
+## Skip rules
+
+A rule with `cloudflare_action: skip` is an exception: requests it matches skip
+other security features. `cloudflare_skip` lists what they skip, with
+[Cloudflare's skip options](https://developers.cloudflare.com/waf/custom-rules/skip/options/):
+
+```yaml
+title: Office network
+cloudflare_action: skip
+cloudflare_skip: [ruleset, http_ratelimit, http_request_firewall_managed]
+cloudflare_skip_logging: false   # optional; Cloudflare logs skipped requests by default
+logsource:
+    category: webserver
+detection:
+    sel:
+        c-ip|cidr: 203.0.113.0/24
+    condition: sel
+```
+
+| `cloudflare_skip` value | Skips |
+| --- | --- |
+| `ruleset` | The remaining custom rules |
+| `phase` | The remaining custom rules of the phase, including custom rulesets run later (`rule` format only: the Terraform provider doesn't support it) |
+| `http_ratelimit` | Rate limiting rules |
+| `http_request_sbfm` | Super Bot Fight Mode rules |
+| `http_request_firewall_managed` | WAF Managed Rules |
+| `zoneLockdown`, `uaBlock`, `bic`, `hot`, `securityLevel`, `rateLimit`, `waf` | Zone Lockdown, User Agent Blocking, Browser Integrity Check, Hotlink Protection, Security Level, and the previous versions of rate limiting and managed rules |
+
+A skip rule only affects the rules after it, so the `rule` and `terraform`
+formats put skip rules first, keeping the order of the rest. The `skip` and
+`skip_logging` options set the defaults, e.g.
+`-O rule_action=skip -O skip=ruleset,http_ratelimit` for a folder of exceptions.
+
 ## Terraform
 
 ```sh
@@ -270,8 +305,7 @@ Strings are escaped for HCL, including `${` and `%{`, so values such as
 
 - `matches` (regular expressions) needs a Business or Enterprise plan, and the
   `log` action an Enterprise plan. Use `rule_action` or `cloudflare_action` to
-  choose another action. The `skip` action isn't supported, since it needs
-  `action_parameters`.
+  choose another action.
 - Response fields such as `http.response.code` exist only in response phases,
   not in WAF custom rules on the request.
 - Regular expressions use Rust's `regex` syntax. Rules that use lookaround,

@@ -70,7 +70,10 @@ MIXED = collection(
 # ── Rule attribute ────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("action", CUSTOM_RULE_ACTIONS)
+NON_SKIP_ACTIONS = [a for a in CUSTOM_RULE_ACTIONS if a != "skip"]
+
+
+@pytest.mark.parametrize("action", NON_SKIP_ACTIONS)
 def test_attribute_sets_the_action(action):
     rules = collection(rule("A", action))
     assert rule_output(rules)[0]["action"] == action
@@ -96,7 +99,7 @@ def test_attribute_is_normalized(value, action):
     assert rule_output(collection(rule("A", value)))[0]["action"] == action
 
 
-@pytest.mark.parametrize("value", ["skip", "deny", "allow", "execute", "", "block,log"])
+@pytest.mark.parametrize("value", ["deny", "allow", "execute", "", "block,log"])
 def test_invalid_attribute(value):
     with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="cloudflare_action must be"):
         CloudflareBackend().convert(collection(rule("A", value)), "rule")
@@ -126,7 +129,7 @@ def test_rule_action_option(value, action):
     assert CloudflareBackend(rule_action=value).rule_action == action
 
 
-@pytest.mark.parametrize("value", ["skip", "deny", ""])
+@pytest.mark.parametrize("value", ["deny", "allow", ""])
 def test_invalid_rule_action_option(value):
     with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="rule_action must be"):
         CloudflareBackend(rule_action=value)

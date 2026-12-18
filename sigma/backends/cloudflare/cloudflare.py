@@ -86,11 +86,21 @@ STRING, ARRAY, INTEGER, IP, BOOLEAN = "string", "array", "integer", "ip", "boole
 MAX_EXPRESSION_LENGTH = 4096
 MAX_REGEXES = 64
 
-# Actions of WAF custom rules (the http_request_firewall_custom phase). "skip"
-# also needs action_parameters, which the backend doesn't write.
-CUSTOM_RULE_ACTIONS = ("block", "challenge", "js_challenge", "managed_challenge", "log")
-# Rule attribute that sets a rule's action, e.g. "cloudflare_action: block".
+# Actions of WAF custom rules (the http_request_firewall_custom phase).
+CUSTOM_RULE_ACTIONS = ("block", "challenge", "js_challenge", "managed_challenge", "log", "skip")
+# Rule attributes: the action ("cloudflare_action: block"), and for skip rules
+# what to skip and whether to log matching requests.
 ACTION_ATTRIBUTE = "cloudflare_action"
+SKIP_ATTRIBUTE = "cloudflare_skip"
+SKIP_LOGGING_ATTRIBUTE = "cloudflare_skip_logging"
+
+# What a skip rule can skip
+# (https://developers.cloudflare.com/waf/custom-rules/skip/options/):
+# the remaining rules of the ruleset or of the phase, later phases, and
+# security products outside the Ruleset Engine.
+SKIP_PHASES = ("http_ratelimit", "http_request_sbfm", "http_request_firewall_managed")
+SKIP_PRODUCTS = ("zoneLockdown", "uaBlock", "bic", "hot", "securityLevel", "rateLimit", "waf")
+SKIP_TARGETS = ("ruleset", "phase", *SKIP_PHASES, *SKIP_PRODUCTS)
 
 
 def escape_string(value: str) -> str:
@@ -323,6 +333,13 @@ class CloudflareBackend(TextQueryBackend):
             backend_options, "max_expression_length", MAX_EXPRESSION_LENGTH
         )
         self.max_regexes: int = self._int_option(backend_options, "max_regexes", MAX_REGEXES)
+        # What skip rules skip, and whether they log, unless a rule sets its own.
+        skip = backend_options.get("skip")
+        self.skip: dict[str, Any] | None = None if skip is None else skip_parameters(skip, "skip")
+        skip_logging = backend_options.get("skip_logging")
+        self.skip_logging: bool | None = (
+            None if skip_logging is None else check_bool(skip_logging, "skip_logging")
+        )
         # Options of the "terraform" output format.
         self.terraform = TerraformOptions.from_backend_options(backend_options)
 
@@ -780,19 +797,54 @@ class CloudflareBackend(TextQueryBackend):
     def custom_rule(
         self, rule: SigmaRule | SigmaCorrelationRule, query: str, index: int
     ) -> dict[str, Any]:
-        """A custom rule for the Rulesets API: action, description, enabled, expression, ref.
+        """A custom rule for the Rulesets API: action, description, enabled, expression, ref,
+        and for skip rules action_parameters and logging.
 
         The ref is the Sigma rule's id, or its title if it has none, so the rule
         keeps its identity in Cloudflare when it is edited.
         """
+        source = getattr(rule, "source", None)
+        attributes = getattr(rule, "custom_attributes", None) or {}
+        action = self.rule_action_for(rule)
         base = str(rule.id) if rule.id else slug(rule.title or "") or "sigma_rule"
-        return {
-            "action": self.rule_action_for(rule),
+        custom_rule: dict[str, Any] = {"action": action}
+
+        skip = attributes.get(SKIP_ATTRIBUTE)
+        skip_logging = attributes.get(SKIP_LOGGING_ATTRIBUTE)
+        if action == "skip":
+            parameters = (
+                self.skip if skip is None else skip_parameters(skip, SKIP_ATTRIBUTE, source)
+            )
+            if parameters is None:
+                raise SigmaFeatureNotSupportedByBackendError(
+                    "Skip rules need to say what to skip: set the cloudflare_skip attribute"
+                    " (or the skip option) to any of " + ", ".join(SKIP_TARGETS) + ".",
+                    source=source,
+                )
+            custom_rule["action_parameters"] = parameters
+            logging = (
+                self.skip_logging
+                if skip_logging is None
+                else check_bool(skip_logging, SKIP_LOGGING_ATTRIBUTE, source)
+            )
+        elif skip is not None or skip_logging is not None:
+            name = SKIP_ATTRIBUTE if skip is not None else SKIP_LOGGING_ATTRIBUTE
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"{name} only applies to skip rules, and this rule's action is {action}.",
+                source=source,
+            )
+        else:
+            logging = None
+
+        custom_rule |= {
             "description": self.rule_description(rule),
             "enabled": True,
             "expression": query,
-            "ref": base if index == 0 else f"{base}_{index + 1}",
         }
+        if logging is not None:
+            custom_rule["logging"] = {"enabled": logging}
+        custom_rule["ref"] = base if index == 0 else f"{base}_{index + 1}"
+        return custom_rule
 
     def finalize_query_terraform(
         self,
@@ -801,10 +853,18 @@ class CloudflareBackend(TextQueryBackend):
         index: int,
         state: ConversionState,
     ) -> dict[str, Any]:
-        return self.custom_rule(rule, query, index)
+        custom_rule = self.custom_rule(rule, query, index)
+        if "phase" in custom_rule.get("action_parameters", {}):
+            raise SigmaFeatureNotSupportedByBackendError(
+                "The Cloudflare Terraform provider can't skip the remaining rules of the phase"
+                " (phase); skip the remaining rules of the ruleset (ruleset) instead, or use"
+                " the rule output format.",
+                source=getattr(rule, "source", None),
+            )
+        return custom_rule
 
     def finalize_output_terraform(self, queries: list[dict[str, Any]]) -> str:
-        return render_terraform(queries, self.terraform)
+        return render_terraform(skip_rules_first(queries), self.terraform)
 
     def finalize_query_rule(
         self,
@@ -816,7 +876,8 @@ class CloudflareBackend(TextQueryBackend):
         return self.custom_rule(rule, query, index)
 
     def finalize_output_rule(self, queries: list[dict[str, Any]]) -> str:
-        return "\n".join(json.dumps(q, indent=2) for q in unique_refs(queries))
+        rules = unique_refs(skip_rules_first(queries))
+        return "\n".join(json.dumps(q, indent=2) for q in rules)
 
 
 # ── Terraform ─────────────────────────────────────────────────────────────────
@@ -861,6 +922,64 @@ def check_action(value: Any, option: str, source: Any = None) -> str:
     return action
 
 
+def check_bool(value: Any, option: str, source: Any = None) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "yes", "1"):
+        return True
+    if text in ("false", "no", "0"):
+        return False
+    raise SigmaFeatureNotSupportedByBackendError(
+        f"{option} must be true or false, not {value!r}.", source=source
+    )
+
+
+def skip_parameters(value: Any, option: str, source: Any = None) -> dict[str, Any]:
+    """The action_parameters of a skip rule, from a list of what to skip.
+
+    Takes a list, or a comma-separated string (as sigma-cli's -O passes it).
+    """
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)):
+        items = [items]
+    canonical = {target.lower(): target for target in SKIP_TARGETS}
+    targets = set()
+    for item in items:
+        target = canonical.get(str(item).strip().lower())
+        if target is None:
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"{option}: can't skip {item!r}; choose from {', '.join(SKIP_TARGETS)}.",
+                source=source,
+            )
+        targets.add(target)
+    if not targets:
+        raise SigmaFeatureNotSupportedByBackendError(
+            f"{option} is empty; choose from {', '.join(SKIP_TARGETS)}.", source=source
+        )
+    if {"ruleset", "phase"} <= targets:
+        raise SigmaFeatureNotSupportedByBackendError(
+            f"{option}: choose either ruleset (the remaining rules of the ruleset) or phase"
+            " (the remaining rules of the phase), not both.",
+            source=source,
+        )
+    parameters: dict[str, Any] = {}
+    if "ruleset" in targets:
+        parameters["ruleset"] = "current"
+    if "phase" in targets:
+        parameters["phase"] = "current"
+    if phases := [p for p in SKIP_PHASES if p in targets]:
+        parameters["phases"] = phases
+    if products := [p for p in SKIP_PRODUCTS if p in targets]:
+        parameters["products"] = products
+    return parameters
+
+
+def skip_rules_first(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Skip rules only affect the rules after them, so they go first (order kept)."""
+    return sorted(rules, key=lambda rule: rule["action"] != "skip")
+
+
 def unique_refs(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copies of the rules with refs made unique, as Cloudflare requires in a ruleset."""
     seen: dict[str, int] = {}
@@ -870,6 +989,15 @@ def unique_refs(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         seen[ref] = seen.get(ref, 0) + 1
         out.append({**rule, "ref": ref if seen[ref] == 1 else f"{ref}_{seen[ref]}"})
     return out
+
+
+def hcl_value(value: Any) -> str:
+    """An HCL literal for a string, a Boolean or a list of strings."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(hcl_string(item) for item in value) + "]"
+    return hcl_string(value)
 
 
 def slug(text: str) -> str:
@@ -948,6 +1076,7 @@ def render_terraform(rules: list[dict[str, Any]], options: TerraformOptions) -> 
     Rule refs are made unique: Cloudflare requires it within a ruleset.
     """
     rule_attributes = []
+    rule_blocks = []
     for rule in unique_refs(rules):
         rule_attributes.append(
             [
@@ -958,6 +1087,18 @@ def render_terraform(rules: list[dict[str, Any]], options: TerraformOptions) -> 
                 ("enabled", "true" if rule["enabled"] else "false"),
             ]
         )
+        # Nested objects (provider 5) or blocks (provider 4) of skip rules.
+        blocks = []
+        if parameters := rule.get("action_parameters"):
+            blocks.append(
+                (
+                    "action_parameters",
+                    [(key, hcl_value(value)) for key, value in parameters.items()],
+                )
+            )
+        if "logging" in rule:
+            blocks.append(("logging", [("enabled", hcl_value(rule["logging"]["enabled"]))]))
+        rule_blocks.append(blocks)
 
     lines = []
     if options.variable:
@@ -985,16 +1126,26 @@ def render_terraform(rules: list[dict[str, Any]], options: TerraformOptions) -> 
             lines.append("  rules = []")
         else:
             lines.append("  rules = [")
-            for attributes in rule_attributes:
+            for attributes, blocks in zip(rule_attributes, rule_blocks, strict=True):
                 lines.append("    {")
                 lines += _attributes(attributes, "      ")
+                for name, block in blocks:
+                    lines.append("")
+                    lines.append(f"      {name} = {{")
+                    lines += _attributes(block, "        ")
+                    lines.append("      }")
                 lines.append("    },")
             lines.append("  ]")
     else:
-        for attributes in rule_attributes:
+        for attributes, blocks in zip(rule_attributes, rule_blocks, strict=True):
             lines.append("")
             lines.append("  rules {")
             lines += _attributes(attributes, "    ")
+            for name, block in blocks:
+                lines.append("")
+                lines.append(f"    {name} {{")
+                lines += _attributes(block, "      ")
+                lines.append("    }")
             lines.append("  }")
     lines.append("}")
     return "\n".join(lines) + "\n"
