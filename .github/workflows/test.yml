@@ -25,6 +25,10 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13"]
         pysigma: ["pysigma>=1.0,<2", "pysigma>=2.0,<3"]
+        exclude:
+          # pySigma 2 requires Python 3.11 or later.
+          - python: "3.10"
+            pysigma: "pysigma>=2.0,<3"
     name: Python ${{ matrix.python }}, ${{ matrix.pysigma }}
     steps:
       - uses: actions/checkout@v4
