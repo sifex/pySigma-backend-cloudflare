@@ -14,6 +14,7 @@ with the ``cased`` modifier keep the case-sensitive operators.
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import re
@@ -43,91 +44,36 @@ from sigma.types import (
     SpecialChars,
 )
 
+from sigma.backends.cloudflare.fields import DEPRECATED_FIELDS, FIELDS
 from sigma.pipelines.cloudflare import cloudflare_waf_pipeline
 
 # ── Field typing ──────────────────────────────────────────────────────────────
 #
 # The Rules language is typed: integers, IP addresses and booleans are written
 # without quotes, and array fields must be unpacked with ``[*]`` inside
-# ``any()``. Every field not listed below is treated as a String.
+# ``any()``. Field names and types come from Cloudflare's fields reference
+# (see fields.py and scripts/update_fields.py).
 
-INTEGER_FIELDS = frozenset(
-    {
-        "http.response.code",
-        "http.request.body.size",
-        "http.request.timestamp.sec",
-        "http.request.timestamp.msec",
-        "ip.src.asnum",
-        "ip.geoip.asnum",
-        "cf.edge.server_port",
-        "cf.threat_score",
-        "cf.bot_management.score",
-        "cf.waf.score",
-        "cf.waf.score.sqli",
-        "cf.waf.score.xss",
-        "cf.waf.score.rce",
-        "cf.waf.content_scan.num_obj",
-        "cf.waf.content_scan.num_malicious_obj",
-        "tcp.dstport",
-        "tcp.srcport",
-        "udp.dstport",
-        "udp.srcport",
-    }
-)
+ALL_FIELDS: dict[str, str] = {**DEPRECATED_FIELDS, **FIELDS}
 
-IP_FIELDS = frozenset({"ip.src", "ip.dst", "cf.edge.server_ip"})
 
-BOOLEAN_FIELDS = frozenset(
-    {
-        "ssl",
-        "cf.client.bot",
-        "cf.bot_management.verified_bot",
-        "cf.bot_management.static_resource",
-        "cf.bot_management.js_detection.passed",
-        "cf.tls_client_auth.cert_presented",
-        "cf.tls_client_auth.cert_verified",
-        "cf.waf.credential_check.password_leaked",
-        "cf.waf.credential_check.username_and_password_leaked",
-        "cf.waf.content_scan.has_obj",
-        "cf.waf.content_scan.has_malicious_obj",
-        "http.request.body.truncated",
-        "http.request.headers.truncated",
-    }
-)
+def _fields_of(*types: str) -> frozenset[str]:
+    return frozenset(name for name, data_type in ALL_FIELDS.items() if data_type in types)
 
-ARRAY_FIELDS = frozenset(
-    {
-        "http.request.headers.names",
-        "http.request.headers.values",
-        "http.request.uri.args.names",
-        "http.request.uri.args.values",
-        "raw.http.request.uri.args.names",
-        "raw.http.request.uri.args.values",
-        "http.request.body.form.names",
-        "http.request.body.form.values",
-        "http.request.accepted_languages",
-        "http.response.headers.names",
-        "http.response.headers.values",
-    }
-)
 
+STRING_FIELDS = _fields_of("String")
+INTEGER_FIELDS = _fields_of("Integer", "Number")
+IP_FIELDS = _fields_of("IP address")
+BOOLEAN_FIELDS = _fields_of("Boolean")
+ARRAY_FIELDS = _fields_of("Array<String>")
 # Maps whose lookups (``map["key"]``) return Array<String>.
-ARRAY_MAPS = frozenset(
-    {
-        "http.request.headers",
-        "http.request.uri.args",
-        "raw.http.request.uri.args",
-        "http.request.cookies",
-        "http.request.body.form",
-        "http.response.headers",
-    }
-)
+ARRAY_MAPS = _fields_of("Map<Array<String>>")
 
 # Header maps are keyed by lower-cased header name.
 LOWERCASE_KEY_MAPS = frozenset({"http.request.headers", "http.response.headers"})
 
 _FIELD_RE = re.compile(
-    r"""^(?P<name>(?:raw\.)?(?:http|ip|cf|ssl|tcp|udp|icmp)(?:\.[a-z0-9_]+)*)"""
+    r"""^(?P<name>[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*)"""
     r"""(?:\[\s*"(?P<key>(?:[^"\\]|\\.)*)"\s*\]|\[(?P<index>\d+)\])?$"""
 )
 # W3C extended log format custom header fields, e.g. cs(X-Forwarded-For).
@@ -135,8 +81,10 @@ _W3C_HEADER_RE = re.compile(r"^cs\((?P<header>[A-Za-z0-9_-]+)\)$")
 
 STRING, ARRAY, INTEGER, IP, BOOLEAN = "string", "array", "integer", "ip", "boolean"
 
-# Cloudflare rejects rule expressions longer than this.
+# Cloudflare rejects rule expressions longer than this, or with more regular
+# expressions than this.
 MAX_EXPRESSION_LENGTH = 4096
+MAX_REGEXES = 64
 
 
 def escape_string(value: str) -> str:
@@ -248,6 +196,38 @@ def plain_text(value: Any) -> str:
     return str(value)
 
 
+def count_regexes(expression: str) -> int:
+    """Number of ``matches`` operators in an expression, outside string literals."""
+    count = 0
+    i = 0
+    while i < len(expression):
+        char = expression[i]
+        if char == '"':
+            i += 1
+            while i < len(expression) and expression[i] != '"':
+                i += 2 if expression[i] == "\\" else 1
+        elif expression.startswith("matches", i) and (i == 0 or expression[i - 1] == " "):
+            count += 1
+            i += len("matches")
+            continue
+        i += 1
+    return count
+
+
+def collapse_wildcards(value: SigmaString) -> SigmaString:
+    """Merge runs of ``*``, which Cloudflare's wildcard patterns reject (``**``)."""
+    parts: list[Any] = []
+    for part in value.s:
+        if part is SpecialChars.WILDCARD_MULTI and parts and parts[-1] is part:
+            continue
+        parts.append(part)
+    if len(parts) == len(value.s):
+        return value
+    collapsed = copy.copy(value)
+    collapsed.s = tuple(parts) if isinstance(value.s, tuple) else parts
+    return collapsed
+
+
 def quote(value: str) -> str:
     return '"' + escape_string(value) + '"'
 
@@ -328,14 +308,22 @@ class CloudflareBackend(TextQueryBackend):
         self.keyword_field: str = backend_options.get("keyword_field", "http.request.full_uri")
         # Action of the custom rule emitted by the "rule" output format.
         self.rule_action: str = backend_options.get("rule_action", "log")
-        # Longest expression to emit (UTF-8 bytes); 0 turns the check off.
+        # Longest expression to emit (UTF-8 bytes), and most regular expressions
+        # (matches operators) per expression; 0 turns a check off.
+        self.max_expression_length: int = self._int_option(
+            backend_options, "max_expression_length", MAX_EXPRESSION_LENGTH
+        )
+        self.max_regexes: int = self._int_option(backend_options, "max_regexes", MAX_REGEXES)
+
+    @staticmethod
+    def _int_option(options: dict[str, Any], name: str, default: int) -> int:
         # Options from sigma-cli (-O name=value) arrive as strings.
-        max_length = backend_options.get("max_expression_length", MAX_EXPRESSION_LENGTH)
+        value = options.get(name, default)
         try:
-            self.max_expression_length: int = int(max_length)
+            return int(value)
         except (TypeError, ValueError):
             raise SigmaFeatureNotSupportedByBackendError(
-                f"max_expression_length must be a whole number, not {max_length!r}."
+                f"{name} must be a whole number, not {value!r}."
             ) from None
 
     # ── Fields ────────────────────────────────────────────────────────────────
@@ -355,22 +343,32 @@ class CloudflareBackend(TextQueryBackend):
             return f'http.request.headers["{w3c.group("header").lower()}"]', ARRAY
 
         match = _FIELD_RE.match(field)
-        if not match:
+        if not match or match.group("name") not in ALL_FIELDS:
             raise SigmaFeatureNotSupportedByBackendError(
                 f"Field '{field}' is not a Cloudflare Rules language field. Map it with a"
                 " processing pipeline (e.g. to http.request.uri.path or"
                 ' http.request.headers["x-custom"]).'
             )
         name, key, index = match.group("name", "key", "index")
+        data_type = ALL_FIELDS[name]
         if key is not None:
             if name not in ARRAY_MAPS:
+                problem = (
+                    "lookups in maps of this type aren't supported"
+                    if data_type.startswith("Map<")
+                    else "it is not a map and can't be looked up by key"
+                )
                 raise SigmaFeatureNotSupportedByBackendError(
-                    f"Field '{name}' is not a map and can't be looked up by key."
+                    f"Field '{name}' has type {data_type}: {problem}."
                 )
             if name in LOWERCASE_KEY_MAPS:
                 key = key.lower()
             return f'{name}["{key}"]', ARRAY
         if index is not None:
+            if name not in ARRAY_FIELDS:
+                raise SigmaFeatureNotSupportedByBackendError(
+                    f"Field '{name}' ({data_type}) is not an array of strings and can't be indexed."
+                )
             # Indexed array element, e.g. http.request.headers.names[0].
             return f"{name}[{index}]", STRING
         if name in ARRAY_FIELDS:
@@ -381,7 +379,15 @@ class CloudflareBackend(TextQueryBackend):
             return name, IP
         if name in BOOLEAN_FIELDS:
             return name, BOOLEAN
-        return name, STRING
+        if name in STRING_FIELDS:
+            return name, STRING
+        if name in ARRAY_MAPS:
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"Field '{name}' is a map: look up a key, e.g. {name}[\"key\"]."
+            )
+        raise SigmaFeatureNotSupportedByBackendError(
+            f"Field '{name}' has type {data_type}, which this backend doesn't support."
+        )
 
     @staticmethod
     def _lhs(field: str, kind: str, func: str | None = None) -> str:
@@ -413,6 +419,7 @@ class CloudflareBackend(TextQueryBackend):
                 )
             return self._typed_condition(name, kind, plain_text(value), value)
 
+        value = collapse_wildcards(value)
         # Strip leading/trailing "*" to detect contains/startswith/endswith.
         starts = value.startswith(SpecialChars.WILDCARD_MULTI)
         ends = value.endswith(SpecialChars.WILDCARD_MULTI) and len(value) > 1
@@ -711,6 +718,7 @@ class CloudflareBackend(TextQueryBackend):
     ) -> Any:
         if isinstance(query, str):
             self.check_expression_length(query, rule)
+            self.check_regex_count(query, rule)
         return super().finalize_query(rule, query, index, state, output_format)
 
     def check_expression_length(
@@ -729,6 +737,21 @@ class CloudflareBackend(TextQueryBackend):
                 f"The expression is {length} characters long; Cloudflare allows at most"
                 f" {self.max_expression_length}. Split the rule into several rules, or set"
                 " the max_expression_length option if your plan allows longer expressions.",
+                source=getattr(rule, "source", None),
+            )
+
+    def check_regex_count(
+        self, expression: str, rule: SigmaRule | SigmaCorrelationRule | None = None
+    ) -> None:
+        """Fail on expressions with more regular expressions than Cloudflare allows."""
+        if self.max_regexes <= 0:
+            return
+        count = count_regexes(expression)
+        if count > self.max_regexes:
+            raise SigmaFeatureNotSupportedByBackendError(
+                f"The expression uses {count} regular expressions; Cloudflare allows at most"
+                f" {self.max_regexes} per rule. Split the rule into several rules, or replace"
+                " regular expressions with contains, wildcard, starts_with or ends_with.",
                 source=getattr(rule, "source", None),
             )
 

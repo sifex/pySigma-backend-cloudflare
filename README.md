@@ -114,6 +114,15 @@ neither mapped nor a Cloudflare field (for example `Image` in a Windows rule)
 fails the conversion with an error, rather than producing an expression
 Cloudflare would reject. Add your own mappings with a processing pipeline.
 
+The backend knows every field in Cloudflare's
+[fields reference](https://developers.cloudflare.com/ruleset-engine/rules-language/fields/reference/)
+and its type. `sigma/backends/cloudflare/fields.py` is generated from the
+reference's source in [cloudflare/cloudflare-docs](https://github.com/cloudflare/cloudflare-docs)
+by `scripts/update_fields.py`, and a weekly CI job reports when it is out of
+date. Deprecated names that still work, such as `ip.geoip.asnum`, are accepted.
+Fields of types the backend doesn't convert yet (Bytes, arrays of integers,
+nested arrays, maps of integers) fail with an error that names the type.
+
 ## Options
 
 | Backend option | Default | Effect |
@@ -121,17 +130,21 @@ Cloudflare would reject. Add your own mappings with a processing pipeline.
 | `keyword_field` | `http.request.full_uri` | Field searched by keywords (values without a field). |
 | `rule_action` | `log` | Action of the custom rule in the `rule` output format. |
 | `max_expression_length` | `4096` | Longest expression allowed, in UTF-8 bytes. `0` turns the check off. |
+| `max_regexes` | `64` | Most regular expressions (`matches`) per expression. `0` turns the check off. |
 
 Set options with sigma-cli's `-O`, e.g. `-O max_expression_length=8192`.
 
-## Expression length
+## Rule limits
 
-Cloudflare rejects expressions longer than 4,096 characters. The backend checks
-every converted rule and fails it with an error that names the rule, rather than
-producing an expression the API would reject. The length is counted in UTF-8
+Cloudflare rejects expressions longer than 4,096 characters, and expressions
+with more than 64 regular expressions
+([limits](https://developers.cloudflare.com/ruleset-engine/rules-language/expressions/#maximum-rule-expression-length)).
+The backend checks every converted rule and fails it with an error that names
+the rule, rather than producing an expression the API would reject. Values with
+`?` wildcards are converted to regular expressions, so they count too. The length is counted in UTF-8
 bytes, so non-ASCII characters count more than once. Value lists are written as
-`in {…}` sets where possible, which keeps long lists short. If your plan allows
-longer expressions, raise the limit with `max_expression_length`.
+`in {…}` sets where possible, which keeps long lists short. Both limits can be
+changed with the options above.
 
 ## Output formats
 
@@ -159,6 +172,8 @@ longer expressions, raise the limit with `max_expression_length`.
   octal escapes and other PCRE-only constructs fail with an error naming the
   construct. Possessive quantifiers (`a++`) are also rejected, because Rust reads
   them as nested repetition.
+- Runs of `*` (`a**b`) are merged into one, since Cloudflare's wildcard
+  patterns reject `**`; the match is the same.
 - `lower()` changes only ASCII letters, so non-ASCII values (`É`) are matched
   case-sensitively.
 - Field references (`fieldref`) and correlation rules are not supported.

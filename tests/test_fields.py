@@ -1,10 +1,13 @@
 """Field resolution: the Sigma field mapping, Cloudflare field types, maps and arrays."""
 
+import re
+
 import pytest
 from rules_language import FIELDS, INT, IP, STRING, Array, Map
 from sigma.exceptions import SigmaFeatureNotSupportedByBackendError
 
 from sigma.backends.cloudflare.cloudflare import (
+    ALL_FIELDS,
     ARRAY_FIELDS,
     ARRAY_MAPS,
     BOOLEAN_FIELDS,
@@ -184,6 +187,19 @@ def test_indexed_array_elements(cf, field, expected):
         ('http.request.headers["a"', "is not a Cloudflare Rules language field"),
         ("http.request.headers[*]", "is not a Cloudflare Rules language field"),
         ('http.host["x"]', "not a map"),
+        ("tcp.dstport", "is not a Cloudflare Rules language field"),
+        ("ip.dst", "is not a Cloudflare Rules language field"),
+        ("http.request.nonexistent", "is not a Cloudflare Rules language field"),
+        ("cf.waf.score.unknown", "is not a Cloudflare Rules language field"),
+        ("http.host[0]", "can't be indexed"),
+        ("http.request.headers[0]", "can't be indexed"),
+        ("http.request.headers", "is a map: look up a key"),
+        ("http.request.cookies", "is a map: look up a key"),
+        ("cf.random_seed", "has type Bytes"),
+        ("cf.bot_management.detection_ids", "has type Array<Number>"),
+        ("http.request.body.multipart.filenames", "has type Array<Array<String>>"),
+        ('http.request.jwt.claims.iat.sec["x"]', "lookups in maps of this type"),
+        ('cf.llm.prompt.custom_topic_categories["x"]', "lookups in maps of this type"),
         ('http.request.headers.names["x"]', "not a map"),
         ("cs(Bad Header)", "is not a Cloudflare Rules language field"),
     ],
@@ -199,3 +215,51 @@ def test_windows_rule_fails_with_a_pipeline_hint(cf):
             "sel:\n    Image|endswith: '\\\\cmd.exe'\ncondition: sel",
             logsource="category: process_creation\nproduct: windows",
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("ip.geoip.asnum", "13335", "ip.geoip.asnum eq 13335"),
+        ("ip.geoip.country", "GB", 'lower(ip.geoip.country) eq "gb"'),
+        ("ip.geoip.is_in_european_union", "true", "ip.geoip.is_in_european_union"),
+    ],
+)
+def test_deprecated_fields_still_work(cf, field, value, expected):
+    assert cf.field(field, value) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("ip.src.is_in_european_union", "true", "ip.src.is_in_european_union"),
+        ("cf.llm.prompt.injection_score", "20", "cf.llm.prompt.injection_score eq 20"),
+        ("cf.timings.origin_ttfb_msec", "500", "cf.timings.origin_ttfb_msec eq 500"),
+        (
+            "cf.waf.signature.request.categories",
+            "sqli",
+            'any(lower(cf.waf.signature.request.categories[*])[*] eq "sqli")',
+        ),
+        (
+            'raw.http.response.headers["X-A"]',
+            "b",
+            'any(lower(raw.http.response.headers["X-A"][*])[*] eq "b")',
+        ),
+        (
+            'http.response.set_cookies["sid"]',
+            "x",
+            'any(lower(http.response.set_cookies["sid"][*])[*] eq "x")',
+        ),
+    ],
+)
+def test_fields_added_from_the_reference(cf, field, value, expected):
+    assert cf.field(field, value) == expected
+
+
+def test_every_documented_field_converts_or_fails_clearly(cf):
+    supported = {"String", "Integer", "Number", "IP address", "Boolean", "Array<String>"}
+    for name, data_type in ALL_FIELDS.items():
+        if data_type in supported:
+            continue
+        with pytest.raises(SigmaFeatureNotSupportedByBackendError, match=re.escape(name)):
+            cf.field(name, "x")

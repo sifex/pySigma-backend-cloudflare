@@ -35,7 +35,7 @@ build-backend = "uv_build"
 # namespace packages, so this distribution ships two namespace modules.
 module-name = ["sigma.backends.cloudflare", "sigma.pipelines.cloudflare"]
 module-root = ""
-source-include = ["tests/**", "uv.lock"]
+source-include = ["tests/**", "scripts/**", "uv.lock"]
 source-exclude = ["tests/wirefilter/target/**"]
 
 [tool.pytest.ini_options]

@@ -17,6 +17,9 @@ import ipaddress
 import re
 from dataclasses import dataclass, field
 
+from sigma.backends.cloudflare.fields import DEPRECATED_FIELDS
+from sigma.backends.cloudflare.fields import FIELDS as DOC_FIELDS
+
 # ── Types ─────────────────────────────────────────────────────────────────────
 
 STRING, INT, IP, BOOL = "String", "Int", "Ip", "Bool"
@@ -41,113 +44,21 @@ class Map:
 ARRAY_STRING = Array(STRING)
 MAP_ARRAY_STRING = Map(ARRAY_STRING)
 
-# Field schema, after Cloudflare's fields reference. Not exhaustive: the fields
-# the backend knows about, plus common ones rules may name directly.
+# Field schema, from Cloudflare's fields reference (generated into the backend's
+# fields.py). Types the validator doesn't model are left out.
+_DOC_TYPES = {
+    "String": STRING,
+    "Integer": INT,
+    "Number": INT,
+    "IP address": IP,
+    "Boolean": BOOL,
+    "Array<String>": ARRAY_STRING,
+    "Map<Array<String>>": MAP_ARRAY_STRING,
+}
 FIELDS: dict[str, object] = {
-    **{
-        name: STRING
-        for name in [
-            "http.host",
-            "http.cookie",
-            "http.referer",
-            "http.user_agent",
-            "http.x_forwarded_for",
-            "http.request.uri",
-            "http.request.uri.path",
-            "http.request.uri.path.extension",
-            "http.request.uri.query",
-            "http.request.full_uri",
-            "http.request.method",
-            "http.request.version",
-            "http.request.body.raw",
-            "http.request.body.mime",
-            "http.response.content_type.media_type",
-            "raw.http.request.uri",
-            "raw.http.request.uri.path",
-            "raw.http.request.uri.query",
-            "raw.http.request.full_uri",
-            "ip.src.country",
-            "ip.src.continent",
-            "ip.src.city",
-            "ip.src.region",
-            "ip.geoip.country",
-            "cf.ray_id",
-            "cf.bot_management.ja3_hash",
-            "cf.bot_management.ja4",
-            "cf.tls_cipher",
-            "cf.tls_version",
-        ]
-    },
-    **{
-        name: INT
-        for name in [
-            "http.response.code",
-            "http.request.body.size",
-            "http.request.timestamp.sec",
-            "http.request.timestamp.msec",
-            "ip.src.asnum",
-            "ip.geoip.asnum",
-            "cf.edge.server_port",
-            "cf.threat_score",
-            "cf.bot_management.score",
-            "cf.waf.score",
-            "cf.waf.score.sqli",
-            "cf.waf.score.xss",
-            "cf.waf.score.rce",
-            "cf.waf.content_scan.num_obj",
-            "cf.waf.content_scan.num_malicious_obj",
-            "tcp.dstport",
-            "tcp.srcport",
-            "udp.dstport",
-            "udp.srcport",
-        ]
-    },
-    **{name: IP for name in ["ip.src", "ip.dst", "cf.edge.server_ip"]},
-    **{
-        name: BOOL
-        for name in [
-            "ssl",
-            "cf.client.bot",
-            "cf.bot_management.verified_bot",
-            "cf.bot_management.static_resource",
-            "cf.bot_management.js_detection.passed",
-            "cf.tls_client_auth.cert_presented",
-            "cf.tls_client_auth.cert_verified",
-            "cf.waf.credential_check.password_leaked",
-            "cf.waf.credential_check.username_and_password_leaked",
-            "cf.waf.content_scan.has_obj",
-            "cf.waf.content_scan.has_malicious_obj",
-            "http.request.body.truncated",
-            "http.request.headers.truncated",
-        ]
-    },
-    **{
-        name: ARRAY_STRING
-        for name in [
-            "http.request.headers.names",
-            "http.request.headers.values",
-            "http.request.uri.args.names",
-            "http.request.uri.args.values",
-            "raw.http.request.uri.args.names",
-            "raw.http.request.uri.args.values",
-            "http.request.body.form.names",
-            "http.request.body.form.values",
-            "http.request.accepted_languages",
-            "http.response.headers.names",
-            "http.response.headers.values",
-        ]
-    },
-    **{
-        name: MAP_ARRAY_STRING
-        for name in [
-            "http.request.headers",
-            "http.request.uri.args",
-            "raw.http.request.uri.args",
-            "http.request.cookies",
-            "http.request.body.form",
-            "http.response.headers",
-        ]
-    },
+    name: _DOC_TYPES[data_type]
+    for name, data_type in {**DEPRECATED_FIELDS, **DOC_FIELDS}.items()
+    if data_type in _DOC_TYPES
 }
 
 # Operators valid for each left-hand type, and the literal they take.
@@ -289,6 +200,8 @@ def check_wildcard_pattern(pattern: str, expr: str, pos: int) -> None:
             if i + 1 >= len(pattern) or pattern[i + 1] not in "*\\":
                 raise RulesLanguageError("invalid escape in wildcard pattern", expr, pos)
             i += 2
+        elif pattern.startswith("**", i):
+            raise RulesLanguageError("'**' is not allowed in wildcard patterns", expr, pos)
         else:
             i += 1
 
@@ -668,7 +581,23 @@ def check(expr: str) -> Node:
     ast = Parser(expr).parse()
     if TypeChecker(expr).condition(ast) != "bool":
         raise RulesLanguageError("expression is not a Bool", expr, 0)
+    if count_regexes(ast) > MAX_REGEXES:
+        raise RulesLanguageError(f"more than {MAX_REGEXES} regular expressions", expr, 0)
     return ast
+
+
+MAX_REGEXES = 64
+
+
+def count_regexes(node: object) -> int:
+    """Number of ``matches`` comparisons in an AST."""
+    if isinstance(node, Compare):
+        return int(node.op == "matches") + count_regexes(node.lhs)
+    if isinstance(node, Node):
+        return sum(count_regexes(value) for value in vars(node).values())
+    if isinstance(node, list):
+        return sum(count_regexes(item) for item in node)
+    return 0
 
 
 # ── Rendering for wirefilter-engine 0.6.1 ─────────────────────────────────────

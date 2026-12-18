@@ -79,7 +79,7 @@ def test_value_lists(cf, modifiers, values, expected):
         ("'*a*b*'", f'{F} wildcard "*a*b*"'),
         ("'a*b*'", f'{F} wildcard "a*b*"'),
         ("'*a*b'", f'{F} wildcard "*a*b"'),
-        ("'A**B'", f'{F} wildcard "A**B"'),
+        ("'A**B'", f'{F} wildcard "A*B"'),
         # Any value, empty value.
         ("'*'", f'{F} wildcard "*"'),
         ("'**'", f'{F} wildcard "*"'),
@@ -206,3 +206,21 @@ def test_wildcard_pattern_escaping(cf, yaml_value, pattern):
 )
 def test_numbers_on_string_fields_are_text(cf, value, expected):
     assert cf.field(Q, value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("'a**b'", 'http.request.uri.query wildcard "a*b"'),
+        ("'a***b'", 'http.request.uri.query wildcard "a*b"'),
+        ("'a**b**c'", 'http.request.uri.query wildcard "a*b*c"'),
+        ("'**'", 'http.request.uri.query wildcard "*"'),
+        ("'**a**'", 'lower(http.request.uri.query) contains "a"'),
+        ("'**a'", 'ends_with(lower(http.request.uri.query), "a")'),
+        ("'a**'", 'starts_with(lower(http.request.uri.query), "a")'),
+        ("'a\\**b'", 'http.request.uri.query wildcard "a\\\\**b"'),
+    ],
+)
+def test_repeated_wildcards_are_merged(cf, value, expected):
+    # Cloudflare rejects "**" in wildcard patterns; "a**b" matches what "a*b" does.
+    assert cf.field("http.request.uri.query", value) == expected

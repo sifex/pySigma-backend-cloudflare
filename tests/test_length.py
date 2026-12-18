@@ -1,4 +1,4 @@
-"""Cloudflare's maximum expression length (4,096 characters)."""
+"""Cloudflare's rule limits: 4,096 characters and 64 regular expressions."""
 
 import json
 
@@ -8,7 +8,7 @@ from sigma.collection import SigmaCollection
 from sigma.exceptions import SigmaFeatureNotSupportedByBackendError
 
 from sigma.backends.cloudflare import CloudflareBackend
-from sigma.backends.cloudflare.cloudflare import MAX_EXPRESSION_LENGTH
+from sigma.backends.cloudflare.cloudflare import MAX_EXPRESSION_LENGTH, MAX_REGEXES, count_regexes
 
 
 def contains_rule(n: int, value: str = "agent") -> SigmaCollection:
@@ -115,3 +115,68 @@ def test_in_lists_keep_long_value_lists_under_the_limit():
     assert expr.startswith("lower(http.request.uri.path) in {")
     assert length(expr) <= 4096
     assert 300 * len('lower(http.request.uri.path) eq "/p000" or ') > 4096
+
+
+# ── Regular expressions per rule (64) ─────────────────────────────────────────
+
+
+def regex_rule(n: int) -> SigmaCollection:
+    values = ", ".join(json.dumps(f"^/p{i}$") for i in range(n))
+    return SigmaCollection.from_yaml(
+        rule_yaml(f"sel:\n    cs-uri-stem|re: [{values}]\ncondition: sel")
+    )
+
+
+def test_default_regex_limit_is_cloudflares():
+    assert MAX_REGEXES == 64
+    assert CloudflareBackend().max_regexes == 64
+
+
+@pytest.mark.parametrize("n", [1, 2, 63, 64, 65, 80])
+def test_regex_limit(cf, n):
+    if n <= 64:
+        (expr,) = CloudflareBackend().convert(regex_rule(n))
+        assert count_regexes(expr) == n
+        cf.validate(expr)
+    else:
+        with pytest.raises(SigmaFeatureNotSupportedByBackendError, match=f"uses {n} regular"):
+            CloudflareBackend().convert(regex_rule(n))
+
+
+def test_question_mark_wildcards_count_as_regexes():
+    values = ", ".join(f"'/a?{i}'" for i in range(65))
+    rules = SigmaCollection.from_yaml(
+        rule_yaml(f"sel:\n    cs-uri-stem: [{values}]\ncondition: sel")
+    )
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="uses 65 regular"):
+        CloudflareBackend().convert(rules)
+
+
+@pytest.mark.parametrize(("value", "limit"), [(0, 0), ("0", 0), (-1, -1), ("100", 100)])
+def test_regex_limit_option(value, limit):
+    backend = CloudflareBackend(max_regexes=value)
+    assert backend.max_regexes == limit
+    assert len(backend.convert(regex_rule(80))) == 1
+
+
+@pytest.mark.parametrize("value", ["abc", "1.5", None])
+def test_invalid_regex_limit_values(value):
+    with pytest.raises(SigmaFeatureNotSupportedByBackendError, match="max_regexes must be"):
+        CloudflareBackend(max_regexes=value)
+
+
+@pytest.mark.parametrize(
+    ("expr", "count"),
+    [
+        ('http.host eq "a"', 0),
+        ('http.host matches "a"', 1),
+        ('http.host matches "a" or http.host matches "b"', 2),
+        ('http.host eq " matches "', 0),
+        ('http.host eq "\\" matches \\"" or http.host matches "x"', 1),
+        ('http.host matches "matches"', 1),
+        ('any(http.request.headers["matches"][*] matches "a")', 1),
+        ('http.host contains "\\\\" and http.host matches "b"', 1),
+    ],
+)
+def test_count_regexes(expr, count):
+    assert count_regexes(expr) == count
