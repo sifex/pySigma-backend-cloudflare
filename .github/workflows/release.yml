@@ -25,6 +25,18 @@ jobs:
         run: uv run --frozen pytest
       - name: Build
         run: uv build
+      # PyPI will require source distributions in the POSIX (pax) tar format.
+      - name: Check the sdist is a POSIX tar archive
+        run: |
+          python3 - dist/*.tar.gz <<'PY'
+          import gzip, sys
+          data = gzip.open(sys.argv[1]).read()
+          headers = [data[i + 257 : i + 265] for i in range(0, len(data), 512)]
+          gnu = [h for h in headers if h == b"ustar  \x00"]
+          assert not gnu, f"{sys.argv[1]} has {len(gnu)} GNU tar headers"
+          assert b"ustar\x0000" in headers, f"{sys.argv[1]} has no POSIX tar headers"
+          print(f"{sys.argv[1]}: POSIX tar")
+          PY
       - name: Smoke-test the wheel
         run: |
           uv run --isolated --no-project --with dist/*.whl python -c \
